@@ -10,5 +10,34 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
 
+  airflow:
+    image: apache/airflow:2.11.0
+    depends_on:
+      - postgres
+    environment:
+      AIRFLOW__CORE__EXECUTOR: SequentialExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__WEBSERVER__SECRET_KEY: newsflow-local-secret
+      PYTHONPATH: /opt/airflow
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      ALPACA_API_KEY: ${ALPACA_API_KEY}
+      ALPACA_SECRET_KEY: ${ALPACA_SECRET_KEY}
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./pipelines:/opt/airflow/dags
+      - ./pipelines:/opt/airflow/pipelines
+      - ./common:/opt/airflow/common
+      - ./sql:/opt/airflow/sql
+    command: >
+      bash -c "airflow db migrate &&
+               airflow users create --username admin --password admin --firstname Admin --lastname User --role Admin --email admin@newsflow.local || true;
+               airflow standalone"
+
 volumes:
   pgdata:
