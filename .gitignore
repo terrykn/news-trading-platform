@@ -7,3 +7,4 @@ app/node_modules/
 app/dist/
 *.log
 .pytest_cache/
+databricks/exports/
