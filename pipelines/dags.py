@@ -2,6 +2,7 @@ from datetime import date, datetime, timedelta
 
 from airflow.decorators import dag, task
 
+from pipelines.dq_checks import run_checks
 from pipelines.jobs_daily_bars import load_bars
 from pipelines.jobs_sec_filings import load_filings
 
@@ -23,7 +24,11 @@ def daily_bars_dag():
     def run_bars(ds=None):
         return load_bars(date.fromisoformat(ds))
 
-    run_bars()
+    @task
+    def run_dq():
+        return run_checks()
+
+    run_bars() >> run_dq()
 
 
 @dag(
@@ -38,7 +43,11 @@ def sec_filings_dag():
     def run_filings():
         return load_filings()
 
-    run_filings()
+    @task
+    def run_dq():
+        return run_checks()
+
+    run_filings() >> run_dq()
 
 
 daily_bars_dag()
