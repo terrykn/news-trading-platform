@@ -54,7 +54,7 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
     ...init,
   });
   if (!res.ok) {
-    throw new Error(`API ${path} failed (${res.status})`);
+    throw new Error(`Service request failed (${res.status})`);
   }
   return (await res.json()) as T;
 }

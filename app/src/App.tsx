@@ -27,7 +27,6 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import {
-  API_BASE,
   type DecisionItem,
   type PortfolioData,
   type PositionItem,
@@ -50,6 +49,16 @@ import {
 type DecisionFilter = "all" | "approved" | "rejected";
 
 const STARTING_EQUITY = 100000;
+
+const GUARDRAIL_LABELS: Record<string, string> = {
+  kill_switch_off: "Kill switch active",
+  daily_trade_cap: "Daily trade cap",
+  actionable: "Hold signal",
+  qty_positive: "Zero quantity",
+  position_limit: "Position limit",
+  cash_available: "Insufficient cash",
+  sell_shares_available: "Insufficient shares",
+};
 
 const FILTER_LABELS: Record<DecisionFilter, string> = {
   all: "All",
@@ -175,7 +184,7 @@ export function App() {
       setError(null);
     } catch (err) {
       setError(
-        err instanceof Error ? err.message : "Unable to reach NewsFlow API"
+        err instanceof Error ? err.message : "Unable to connect to the trading service"
       );
     } finally {
       setLoading(false);
@@ -266,9 +275,9 @@ export function App() {
                   NewsFlow Desk
                 </span>
                 <span className="h-3.5 w-px bg-white/[0.1]" aria-hidden="true" />
-                <span className="font-mono text-xs text-ink-muted">Paper / IEX</span>
+                <span className="text-xs text-ink-muted">Paper account</span>
               </div>
-              <p className="mt-1 font-mono text-xs text-ink-muted">API {API_BASE}</p>
+              <p className="mt-1 text-xs text-ink-muted">News-driven portfolio monitor</p>
             </div>
           </div>
 
@@ -340,7 +349,7 @@ export function App() {
                 strokeWidth={1.5}
               />
               <span>
-                Kill switch is persisted ON in PostgreSQL app_settings. All incoming Gemini proposals are deterministically rejected before order routing.
+                Trading is paused. All incoming trade proposals are blocked until you resume.
               </span>
             </div>
             <Button
@@ -530,7 +539,7 @@ export function App() {
                     </ResponsiveContainer>
                   ) : (
                     <div className="flex h-full items-center justify-center font-mono text-xs text-ink-muted">
-                      No portfolio snapshots yet. Run pipelines.pnl to record snapshots
+                      Portfolio history will appear once valuation snapshots are recorded
                     </div>
                   )}
                 </div>
@@ -756,7 +765,7 @@ export function App() {
                                 key={name}
                                 className="inline-flex items-center rounded-tag border border-signal-negative/25 bg-signal-negative/[0.08] px-2 py-0.5 font-mono text-xs text-signal-negative"
                               >
-                                {name}
+                                {GUARDRAIL_LABELS[name] ?? name}
                               </span>
                             ))
                           )}
@@ -771,8 +780,8 @@ export function App() {
         </section>
 
         <footer className="flex flex-wrap items-center justify-between gap-4 border-t border-white/[0.08] pt-6 font-mono text-xs text-ink-muted">
-          <span>NewsFlow · Paper trading only · Alpaca IEX feed · No slippage or dividends</span>
-          <span>Data served exclusively via FastAPI REST endpoints</span>
+          <span>NewsFlow · Simulated paper portfolio · Excludes slippage and dividends</span>
+          <span>Refreshes every 15s</span>
         </footer>
       </main>
     </div>
