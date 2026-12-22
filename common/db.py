@@ -9,13 +9,20 @@ except ImportError:
 
 try:
     import psycopg as _db_driver
+    _IS_PSYCOPG3 = True
 except ImportError:
     import psycopg2 as _db_driver
+    _IS_PSYCOPG3 = False
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
 
 def get_conn():
+    database_url = os.environ.get("DATABASE_URL")
+    if database_url:
+        if _IS_PSYCOPG3:
+            return _db_driver.connect(database_url, prepare_threshold=None)
+        return _db_driver.connect(database_url)
     return _db_driver.connect(
         host=os.environ.get("POSTGRES_HOST", "localhost"),
         port=int(os.environ.get("POSTGRES_PORT", "5432")),

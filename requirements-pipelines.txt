@@ -1,0 +1,6 @@
+-r requirements.txt
+confluent-kafka>=2.6.0
+datadog>=0.50.0
+google-genai>=1.0.0
+pandas>=2.2.0
+requests>=2.32.0

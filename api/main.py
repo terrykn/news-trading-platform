@@ -1,4 +1,4 @@
-from fastapi import FastAPI
+from fastapi import APIRouter, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -16,6 +16,8 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+router = APIRouter()
+
 
 def _read_kill_switch(cur) -> bool:
     cur.execute("SELECT value FROM app_settings WHERE key = 'kill_switch'")
@@ -28,12 +30,12 @@ def _read_kill_switch(cur) -> bool:
     return str(val).lower() == "true"
 
 
-@app.get("/health")
+@router.get("/health")
 def health():
     return {"status": "ok"}
 
 
-@app.get("/portfolio")
+@router.get("/portfolio")
 def portfolio():
     with get_conn() as conn:
         with conn.cursor() as cur:
@@ -78,7 +80,7 @@ def portfolio():
     }
 
 
-@app.get("/positions")
+@router.get("/positions")
 def positions():
     with get_conn() as conn:
         with conn.cursor() as cur:
@@ -135,7 +137,7 @@ def positions():
     return items
 
 
-@app.get("/decisions")
+@router.get("/decisions")
 def decisions(limit: int = 25):
     safe_limit = max(1, min(limit, 200))
     with get_conn() as conn:
@@ -187,7 +189,7 @@ def decisions(limit: int = 25):
     ]
 
 
-@app.get("/snapshots")
+@router.get("/snapshots")
 def snapshots(limit: int = 100):
     safe_limit = max(1, min(limit, 1000))
     with get_conn() as conn:
@@ -219,7 +221,7 @@ class KillSwitchPayload(BaseModel):
     on: bool
 
 
-@app.get("/kill-switch")
+@router.get("/kill-switch")
 def get_kill_switch_endpoint():
     with get_conn() as conn:
         with conn.cursor() as cur:
@@ -227,7 +229,7 @@ def get_kill_switch_endpoint():
     return {"on": on}
 
 
-@app.post("/kill-switch")
+@router.post("/kill-switch")
 def set_kill_switch(body: KillSwitchPayload):
     value_json = "true" if body.on else "false"
     with get_conn() as conn:
@@ -246,3 +248,7 @@ def set_kill_switch(body: KillSwitchPayload):
             updated_at = cur.fetchone()[0]
         conn.commit()
     return {"on": body.on, "updated_at": updated_at.isoformat()}
+
+
+app.include_router(router)
+app.include_router(router, prefix="/api")

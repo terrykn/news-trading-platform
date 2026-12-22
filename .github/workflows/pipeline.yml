@@ -1,0 +1,49 @@
+name: NewsFlow Cloud Pipeline
+
+on:
+  schedule:
+    - cron: "*/30 13-21 * * 1-5"
+    - cron: "0 12 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      with_filings:
+        description: "Include SEC EDGAR filings sync"
+        type: boolean
+        default: true
+      decision_limit:
+        description: "Max new headlines to evaluate with Gemini"
+        type: string
+        default: "3"
+
+concurrency:
+  group: newsflow-cloud-pipeline
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: requirements-pipelines.txt
+
+      - name: Install pipeline dependencies
+        run: pip install -r requirements-pipelines.txt
+
+      - name: Run NewsFlow sync pipeline
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.5-flash-lite' }}
+        run: |
+          FLAGS="--bootstrap --with-bars --decision-limit ${{ inputs.decision_limit || '3' }}"
+          if [ "${{ github.event.schedule }}" = "0 12 * * 1-5" ] || [ "${{ inputs.with_filings }}" = "true" ]; then
+            FLAGS="$FLAGS --with-filings"
+          fi
+          python -m pipelines.sync_cloud $FLAGS
