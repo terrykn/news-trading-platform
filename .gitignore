@@ -8,3 +8,4 @@ app/dist/
 *.log
 .pytest_cache/
 databricks/exports/
+*.tsbuildinfo

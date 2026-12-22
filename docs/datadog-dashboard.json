@@ -1,0 +1,55 @@
+{
+  "title": "NewsFlow Pipeline & Trading Health",
+  "description": "Operational health for NewsFlow streaming, data quality, and paper portfolio metrics.",
+  "layout_type": "ordered",
+  "widgets": [
+    {
+      "definition": {
+        "title": "Feed Freshness (Seconds)",
+        "type": "timeseries",
+        "requests": [
+          {
+            "q": "avg:pipeline.freshness_seconds{*} by {source}",
+            "display_type": "line"
+          }
+        ]
+      }
+    },
+    {
+      "definition": {
+        "title": "Data Quality Checks Passed (1 = PASS, 0 = FAIL)",
+        "type": "timeseries",
+        "requests": [
+          {
+            "q": "avg:pipeline.dq_passed{*}",
+            "display_type": "line"
+          }
+        ]
+      }
+    },
+    {
+      "definition": {
+        "title": "Paper Portfolio P&L ($)",
+        "type": "timeseries",
+        "requests": [
+          {
+            "q": "avg:portfolio.pnl{*}",
+            "display_type": "line"
+          }
+        ]
+      }
+    },
+    {
+      "definition": {
+        "title": "Kafka Consumer Group Lag",
+        "type": "timeseries",
+        "requests": [
+          {
+            "q": "avg:pipeline.kafka_lag{*} by {group}",
+            "display_type": "line"
+          }
+        ]
+      }
+    }
+  ]
+}
