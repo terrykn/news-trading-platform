@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import {
   ArrowUpRight,
+  Lock,
   RefreshCw,
   ShieldAlert,
+  Unlock,
 } from "lucide-react";
 import {
   Area,
@@ -36,6 +38,7 @@ import {
   fetchPositions,
   fetchSnapshots,
   setKillSwitch,
+  verifyAdminKey,
 } from "@/lib/api";
 import {
   cn,
@@ -164,6 +167,16 @@ export function App() {
   const [togglingKill, setTogglingKill] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<DecisionFilter>("all");
+  const [adminKey, setAdminKey] = useState<string>(
+    () => window.sessionStorage.getItem("nf_admin_key") ?? ""
+  );
+  const [showUnlock, setShowUnlock] = useState(false);
+  const [keyInput, setKeyInput] = useState("");
+  const [verifyingKey, setVerifyingKey] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  const isAdmin = adminKey.length > 0;
+
   const loadAll = useCallback(async (isInitial = false) => {
     if (isInitial) {
       setLoading(true);
@@ -201,16 +214,52 @@ export function App() {
   }, [loadAll]);
 
   const handleToggleKillSwitch = async (next: boolean) => {
+    if (!adminKey) {
+      return;
+    }
     setTogglingKill(true);
     try {
-      const res = await setKillSwitch(next);
+      const res = await setKillSwitch(next, adminKey);
       setPortfolio((prev) => (prev ? { ...prev, kill_switch: res.on } : prev));
       setError(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to update kill switch");
+      const msg = err instanceof Error ? err.message : "Failed to update kill switch";
+      if (msg === "Invalid admin key") {
+        window.sessionStorage.removeItem("nf_admin_key");
+        setAdminKey("");
+      }
+      setError(msg);
     } finally {
       setTogglingKill(false);
     }
+  };
+
+  const handleUnlockSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    const candidate = keyInput.trim();
+    if (!candidate) {
+      return;
+    }
+    setVerifyingKey(true);
+    setAuthError(null);
+    try {
+      await verifyAdminKey(candidate);
+      window.sessionStorage.setItem("nf_admin_key", candidate);
+      setAdminKey(candidate);
+      setKeyInput("");
+      setShowUnlock(false);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : "Invalid admin key");
+    } finally {
+      setVerifyingKey(false);
+    }
+  };
+
+  const handleLock = () => {
+    window.sessionStorage.removeItem("nf_admin_key");
+    setAdminKey("");
+    setShowUnlock(false);
+    setAuthError(null);
   };
 
   const filteredDecisions = useMemo(() => {
@@ -269,16 +318,11 @@ export function App() {
         <div className="mx-auto flex min-h-16 max-w-[1440px] flex-wrap items-center justify-between gap-4 px-6 py-3">
           <div className="flex items-center gap-3">
             <BrandMark />
-            <div>
-              <div className="flex items-center gap-2">
-                <span className="text-base font-medium leading-none tracking-[-0.01em] text-ink-primary">
-                  NewsFlow Desk
-                </span>
-                <span className="h-3.5 w-px bg-white/[0.1]" aria-hidden="true" />
-                <span className="text-xs text-ink-muted">Paper account</span>
-              </div>
-              <p className="mt-1 text-xs text-ink-muted">News-driven portfolio monitor</p>
-            </div>
+            <span className="text-base font-medium leading-none tracking-[-0.01em] text-ink-primary">
+              NewsFlow
+            </span>
+            <span className="h-4 w-px bg-white/[0.1]" aria-hidden="true" />
+            <span className="text-[13px] text-ink-muted">Paper portfolio</span>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -298,13 +342,65 @@ export function App() {
 
               <span className="h-4 w-px bg-white/[0.08]" aria-hidden="true" />
 
-              <Switch
-                aria-label="Toggle execution kill switch"
-                checked={killSwitchOn}
-                disabled={togglingKill || loading}
-                onCheckedChange={handleToggleKillSwitch}
-              />
+              {isAdmin ? (
+                <div className="flex items-center gap-2">
+                  <Switch
+                    aria-label="Toggle execution kill switch"
+                    checked={killSwitchOn}
+                    disabled={togglingKill || loading}
+                    onCheckedChange={handleToggleKillSwitch}
+                  />
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    onClick={handleLock}
+                    title="Lock owner controls"
+                    aria-label="Lock owner controls"
+                    className="h-7 w-7 text-ink-muted hover:text-ink-primary"
+                  >
+                    <Unlock className="h-4 w-4" strokeWidth={1.5} />
+                  </Button>
+                </div>
+              ) : (
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  onClick={() => {
+                    setShowUnlock((prev) => !prev);
+                    setAuthError(null);
+                  }}
+                  title="Unlock owner controls"
+                  aria-label="Unlock owner controls"
+                  className="h-7 w-7 text-ink-muted hover:text-ink-primary"
+                >
+                  <Lock className="h-4 w-4" strokeWidth={1.5} />
+                </Button>
+              )}
             </div>
+
+            {showUnlock && !isAdmin && (
+              <form
+                onSubmit={(e) => void handleUnlockSubmit(e)}
+                className="flex items-center gap-2"
+              >
+                <input
+                  type="password"
+                  value={keyInput}
+                  onChange={(e) => setKeyInput(e.target.value)}
+                  placeholder="Admin key"
+                  autoComplete="off"
+                  className="h-9 w-40 rounded-control border border-white/[0.12] bg-surface-card px-3 font-mono text-xs text-ink-primary placeholder:text-ink-muted focus:border-signal-accent/70 focus:outline-none"
+                />
+                <Button
+                  type="submit"
+                  size="default"
+                  variant="secondary"
+                  disabled={verifyingKey}
+                >
+                  Unlock
+                </Button>
+              </form>
+            )}
 
 
             <Button
@@ -341,6 +437,12 @@ export function App() {
           </div>
         </div>
 
+        {authError && (
+          <div className="rounded-card border border-signal-negative/30 bg-signal-negative/[0.08] px-4 py-3 font-mono text-xs text-signal-negative">
+            {authError}
+          </div>
+        )}
+
         {killSwitchOn && (
           <div className="flex flex-wrap items-center justify-between gap-4 rounded-card border border-signal-negative/30 bg-signal-negative/[0.08] px-5 py-3 text-[13px] text-ink-primary">
             <div className="flex items-center gap-3">
@@ -349,18 +451,20 @@ export function App() {
                 strokeWidth={1.5}
               />
               <span>
-                Trading is paused. All incoming trade proposals are blocked until you resume.
+                Trading is paused. All incoming trade proposals are blocked until trading resumes.
               </span>
             </div>
-            <Button
-              variant="outline"
-              size="sm"
-              className="border-signal-negative/35 text-ink-primary hover:bg-signal-negative/15"
-              onClick={() => void handleToggleKillSwitch(false)}
-              disabled={togglingKill}
-            >
-              Resume trading
-            </Button>
+            {isAdmin && (
+              <Button
+                variant="outline"
+                size="sm"
+                className="border-signal-negative/35 text-ink-primary hover:bg-signal-negative/15"
+                onClick={() => void handleToggleKillSwitch(false)}
+                disabled={togglingKill}
+              >
+                Resume trading
+              </Button>
+            )}
           </div>
         )}
 

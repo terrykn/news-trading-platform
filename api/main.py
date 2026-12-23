@@ -1,4 +1,7 @@
-from fastapi import APIRouter, FastAPI
+import hmac
+import os
+
+from fastapi import APIRouter, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -234,6 +237,18 @@ class KillSwitchPayload(BaseModel):
     on: bool
 
 
+def _require_admin(x_admin_key: str | None):
+    expected = os.environ.get("ADMIN_API_KEY", "").strip()
+    if not expected or not x_admin_key or not hmac.compare_digest(x_admin_key, expected):
+        raise HTTPException(status_code=401, detail="Admin authorization required")
+
+
+@router.post("/admin/verify")
+def verify_admin(x_admin_key: str | None = Header(default=None)):
+    _require_admin(x_admin_key)
+    return {"authorized": True}
+
+
 @router.get("/kill-switch")
 def get_kill_switch_endpoint():
     with get_conn() as conn:
@@ -243,7 +258,8 @@ def get_kill_switch_endpoint():
 
 
 @router.post("/kill-switch")
-def set_kill_switch(body: KillSwitchPayload):
+def set_kill_switch(body: KillSwitchPayload, x_admin_key: str | None = Header(default=None)):
+    _require_admin(x_admin_key)
     value_json = "true" if body.on else "false"
     with get_conn() as conn:
         with conn.cursor() as cur:

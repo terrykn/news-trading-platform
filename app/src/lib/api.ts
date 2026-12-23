@@ -49,12 +49,16 @@ export interface SnapshotPoint {
 }
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const { headers, ...rest } = init ?? {};
   const res = await fetch(`${API_BASE}${path}`, {
-    headers: { "Content-Type": "application/json" },
-    ...init,
+    ...rest,
+    headers: {
+      "Content-Type": "application/json",
+      ...(headers ?? {}),
+    },
   });
   if (!res.ok) {
-    throw new Error(`Service request failed (${res.status})`);
+    throw new Error(res.status === 401 ? "Invalid admin key" : `Service request failed (${res.status})`);
   }
   return (await res.json()) as T;
 }
@@ -75,9 +79,20 @@ export function fetchSnapshots(limit = 120): Promise<SnapshotPoint[]> {
   return requestJson<SnapshotPoint[]>(`/snapshots?limit=${limit}`);
 }
 
-export function setKillSwitch(on: boolean): Promise<{ on: boolean; updated_at: string }> {
+export function verifyAdminKey(adminKey: string): Promise<{ authorized: boolean }> {
+  return requestJson<{ authorized: boolean }>("/admin/verify", {
+    method: "POST",
+    headers: { "X-Admin-Key": adminKey },
+  });
+}
+
+export function setKillSwitch(
+  on: boolean,
+  adminKey: string
+): Promise<{ on: boolean; updated_at: string }> {
   return requestJson<{ on: boolean; updated_at: string }>("/kill-switch", {
     method: "POST",
+    headers: { "X-Admin-Key": adminKey },
     body: JSON.stringify({ on }),
   });
 }
