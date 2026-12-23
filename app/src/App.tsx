@@ -188,8 +188,8 @@ export function App() {
       const [p, pos, dec, snaps] = await Promise.all([
         fetchPortfolio(),
         fetchPositions(),
-        fetchDecisions(40),
-        fetchSnapshots(120),
+        fetchDecisions(60),
+        fetchSnapshots(180),
       ]);
       setPortfolio(p);
       setPositions(pos);
@@ -278,14 +278,17 @@ export function App() {
     [decisions]
   );
 
-  const chartData = useMemo<ChartPoint[]>(
-    () =>
-      snapshots.map((s) => ({
-        ...s,
-        label: formatChartTime(s.ts),
-      })),
-    [snapshots]
-  );
+  const chartData = useMemo<ChartPoint[]>(() => {
+    const first = snapshots[0]?.ts;
+    const last = snapshots[snapshots.length - 1]?.ts;
+    const multiDay =
+      Boolean(first && last) &&
+      Math.abs(new Date(last!).getTime() - new Date(first!).getTime()) > 24 * 60 * 60 * 1000;
+    return snapshots.map((s) => ({
+      ...s,
+      label: formatChartTime(s.ts, multiDay),
+    }));
+  }, [snapshots]);
 
   const yScale = useMemo(() => {
     if (chartData.length === 0) {

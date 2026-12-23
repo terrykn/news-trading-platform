@@ -38,8 +38,14 @@ export function formatTimestamp(iso: string | null): string {
   });
 }
 
-export function formatChartTime(iso: string): string {
+export function formatChartTime(iso: string, multiDay = false): string {
   const dt = new Date(iso);
+  if (multiDay) {
+    return dt.toLocaleDateString("en-US", {
+      month: "short",
+      day: "2-digit",
+    });
+  }
   return dt.toLocaleTimeString("en-US", {
     hour: "2-digit",
     minute: "2-digit",

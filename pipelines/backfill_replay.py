@@ -1,0 +1,454 @@
+import argparse
+import json
+import os
+import time
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+
+import requests
+from dotenv import load_dotenv
+from google import genai
+
+from common.db import get_conn, run_sql_file
+from common.seed import seed_all
+from common.watchlist import WATCHLIST
+from pipelines.decisions import (
+    MAX_POSITION_PCT,
+    MODEL_NAME,
+    Proposal,
+    evaluate_guardrails,
+)
+from pipelines.jobs_daily_bars import load_bars
+from pipelines.pnl import STARTING_EQUITY
+
+load_dotenv()
+
+
+def _alpaca_headers():
+    return {
+        "APCA-API-KEY-ID": os.environ["ALPACA_API_KEY"],
+        "APCA-API-SECRET-KEY": os.environ["ALPACA_SECRET_KEY"],
+    }
+
+
+def backfill_news(days: int = 30, per_chunk_limit: int = 50):
+    end_dt = datetime.now(timezone.utc)
+    start_dt = end_dt - timedelta(days=days)
+    chunk_days = 3
+    cursor = start_dt
+    total_inserted = 0
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            while cursor < end_dt:
+                chunk_end = min(cursor + timedelta(days=chunk_days), end_dt)
+                resp = requests.get(
+                    "https://data.alpaca.markets/v1beta1/news",
+                    headers=_alpaca_headers(),
+                    params={
+                        "symbols": ",".join(WATCHLIST),
+                        "start": cursor.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "end": chunk_end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "limit": per_chunk_limit,
+                        "sort": "desc",
+                    },
+                    timeout=30,
+                )
+                resp.raise_for_status()
+                for item in resp.json().get("news", []):
+                    for symbol in item.get("symbols", []):
+                        ticker = symbol.upper()
+                        if ticker not in WATCHLIST:
+                            continue
+                        cur.execute(
+                            """
+                            INSERT INTO raw_news (
+                                id, ticker, headline, summary, source, author, url, published_at, updated_at, payload
+                            )
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                            ON CONFLICT (id, ticker) DO NOTHING
+                            """,
+                            (
+                                int(item["id"]),
+                                ticker,
+                                item["headline"],
+                                item.get("summary"),
+                                item.get("source"),
+                                item.get("author"),
+                                item.get("url"),
+                                item["created_at"],
+                                item.get("updated_at"),
+                                json.dumps(item),
+                            ),
+                        )
+                        total_inserted += cur.rowcount
+                cursor = chunk_end
+                time.sleep(0.2)
+        conn.commit()
+    run_sql_file("sql/002_transforms.sql")
+    print(f"backfilled_news_inserted={total_inserted} days={days}")
+    return total_inserted
+
+
+def _reset_main_account(cur):
+    cur.execute("SELECT account_id FROM accounts WHERE name = 'main'")
+    account_id = cur.fetchone()[0]
+    cur.execute("DELETE FROM fills WHERE order_id IN (SELECT id FROM orders WHERE account_id = %s)", (account_id,))
+    cur.execute("DELETE FROM orders WHERE account_id = %s", (account_id,))
+    cur.execute("DELETE FROM positions WHERE account_id = %s", (account_id,))
+    cur.execute("DELETE FROM portfolio_snapshots WHERE account_id = %s", (account_id,))
+    cur.execute("DELETE FROM decisions")
+    cur.execute(
+        "UPDATE accounts SET cash = %s, updated_at = now() WHERE account_id = %s",
+        (Decimal(str(STARTING_EQUITY)), account_id),
+    )
+    return account_id
+
+
+def _load_price_table(cur, start_date: date):
+    cur.execute(
+        """
+        SELECT ticker, trade_date, open, close, vwap
+        FROM daily_bars
+        WHERE trade_date >= %s
+        ORDER BY trade_date ASC, ticker ASC
+        """,
+        (start_date - timedelta(days=7),),
+    )
+    prices = {}
+    trading_days = set()
+    for ticker, td, op, cl, vw in cur.fetchall():
+        prices[(ticker, td)] = {
+            "open": float(op),
+            "close": float(cl),
+            "vwap": float(vw) if vw is not None else float(cl),
+        }
+        if td >= start_date:
+            trading_days.add(td)
+    return prices, sorted(trading_days)
+
+
+def _latest_bar_on_or_before(prices: dict, ticker: str, target_day: date):
+    for offset in range(0, 10):
+        candidate = target_day - timedelta(days=offset)
+        bar = prices.get((ticker, candidate))
+        if bar is not None:
+            return bar
+    return None
+
+
+def _select_day_headlines(cur, window_start: datetime, window_end: datetime, max_per_day: int):
+    cur.execute(
+        """
+        SELECT news_id, ticker, headline, published_at
+        FROM news_events
+        WHERE published_at > %s AND published_at <= %s
+        ORDER BY published_at ASC
+        """,
+        (window_start, window_end),
+    )
+    rows = cur.fetchall()
+    selected = []
+    seen_tickers = set()
+    for news_id, ticker, headline, published_at in rows:
+        if ticker in seen_tickers:
+            continue
+        selected.append((news_id, ticker, headline, published_at))
+        seen_tickers.add(ticker)
+        if len(selected) >= max_per_day:
+            break
+    return selected
+
+
+def _propose_with_retry(client: genai.Client, prompt: str, attempts: int = 3) -> Proposal:
+    last_err = None
+    for idx in range(attempts):
+        try:
+            resp = client.models.generate_content(
+                model=MODEL_NAME,
+                contents=prompt,
+                config={
+                    "response_mime_type": "application/json",
+                    "response_schema": Proposal,
+                },
+            )
+            proposal = resp.parsed
+            if proposal is None:
+                proposal = Proposal.model_validate_json(resp.text)
+            return proposal
+        except Exception as exc:
+            last_err = exc
+            time.sleep(2.0 * (idx + 1))
+    raise last_err
+
+
+def replay(days: int = 30, max_per_day: int = 3, max_calls: int = 60, reset: bool = True):
+    run_sql_file("sql/001_schema.sql")
+    seed_all()
+    today = date.today()
+    start_date = today - timedelta(days=days)
+    load_bars(today, lookback_days=days + 7)
+    backfill_news(days=days)
+
+    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            if reset:
+                account_id = _reset_main_account(cur)
+            else:
+                cur.execute("SELECT account_id FROM accounts WHERE name = 'main'")
+                account_id = cur.fetchone()[0]
+            prices, trading_days = _load_price_table(cur, start_date)
+        conn.commit()
+
+    if not trading_days:
+        print("no_trading_days_found")
+        return
+
+    cash = STARTING_EQUITY
+    positions: dict[str, dict[str, float]] = {}
+    calls_used = 0
+    approved_total = 0
+
+    first_day_open = datetime(
+        trading_days[0].year, trading_days[0].month, trading_days[0].day, 14, 30, tzinfo=timezone.utc
+    )
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO portfolio_snapshots (account_id, ts, cash, equity, pnl)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (account_id, ts) DO UPDATE SET
+                    cash = EXCLUDED.cash,
+                    equity = EXCLUDED.equity,
+                    pnl = EXCLUDED.pnl
+                """,
+                (
+                    account_id,
+                    first_day_open,
+                    Decimal(str(round(cash, 2))),
+                    Decimal(str(round(STARTING_EQUITY, 2))),
+                    Decimal("0.00"),
+                ),
+            )
+        conn.commit()
+
+    prev_close_dt = first_day_open - timedelta(days=2)
+
+    for td in trading_days:
+        eod_dt = datetime(td.year, td.month, td.day, 21, 0, tzinfo=timezone.utc)
+        now_utc = datetime.now(timezone.utc).replace(microsecond=0)
+        snap_dt = min(eod_dt, now_utc)
+        approved_today = 0
+
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                day_headlines = _select_day_headlines(cur, prev_close_dt, snap_dt, max_per_day)
+
+        for news_id, ticker, headline, published_at in day_headlines:
+            if calls_used >= max_calls:
+                break
+            bar = _latest_bar_on_or_before(prices, ticker, td)
+            if bar is None:
+                continue
+            market_open_dt = datetime(td.year, td.month, td.day, 14, 30, tzinfo=timezone.utc)
+            exec_price = bar["open"] if published_at <= market_open_dt else bar["vwap"]
+
+            invested_mv = 0.0
+            for pos_ticker, pos_state in positions.items():
+                pos_bar = _latest_bar_on_or_before(prices, pos_ticker, td)
+                mark = pos_bar["open"] if pos_bar else pos_state["avg_cost"]
+                invested_mv += pos_state["qty"] * mark
+            equity_now = cash + invested_mv
+            cur_pos_qty = int(positions.get(ticker, {}).get("qty", 0))
+
+            prompt = (
+                f"Date: {td.isoformat()}\n"
+                f"Ticker: {ticker}\n"
+                f"Price: ${exec_price:.2f}\n"
+                f"Current position: {cur_pos_qty} shares\n"
+                f"Available cash: ${cash:.2f}, Portfolio equity: ${equity_now:.2f}\n"
+                f"Headline: {headline}\n"
+                "Evaluate this breaking headline using only the information above. "
+                "Propose action (buy, sell, or hold), integer share quantity (1-25 for buy/sell, 0 for hold), "
+                "and concise reasoning grounded only in the headline."
+            )
+            proposal = _propose_with_retry(client, prompt)
+            calls_used += 1
+
+            approved, checks = evaluate_guardrails(
+                action=proposal.action,
+                qty=proposal.qty,
+                price=exec_price,
+                equity=equity_now,
+                cash=cash,
+                current_position_qty=cur_pos_qty,
+                approved_trades_today=approved_today,
+                kill_switch=False,
+                max_position_pct=MAX_POSITION_PCT,
+            )
+
+            with get_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO decisions (
+                            news_id, ticker, action, qty, reasoning, model, approved, guardrail_checks, created_at
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        RETURNING id
+                        """,
+                        (
+                            news_id,
+                            ticker,
+                            proposal.action.value,
+                            max(proposal.qty, 0),
+                            proposal.reasoning,
+                            MODEL_NAME,
+                            approved,
+                            json.dumps(checks),
+                            published_at,
+                        ),
+                    )
+                    decision_id = cur.fetchone()[0]
+
+                    if approved:
+                        approved_today += 1
+                        approved_total += 1
+                        side = proposal.action.value
+                        qty = proposal.qty
+                        broker_order_id = f"backfill-d{decision_id}"
+                        cur.execute(
+                            """
+                            INSERT INTO orders (
+                                account_id, decision_id, broker_order_id, ticker, side, order_type, qty, status, submitted_at, updated_at
+                            )
+                            VALUES (%s, %s, %s, %s, %s, 'market', %s, 'filled', %s, %s)
+                            ON CONFLICT (broker_order_id) DO NOTHING
+                            RETURNING id
+                            """,
+                            (account_id, decision_id, broker_order_id, ticker, side, qty, published_at, published_at),
+                        )
+                        order_id = cur.fetchone()[0]
+                        cur.execute(
+                            """
+                            INSERT INTO fills (order_id, broker_fill_id, ticker, side, qty, price, filled_at)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s)
+                            ON CONFLICT (broker_fill_id) DO NOTHING
+                            """,
+                            (
+                                order_id,
+                                f"{broker_order_id}-fill",
+                                ticker,
+                                side,
+                                qty,
+                                Decimal(str(round(exec_price, 4))),
+                                published_at,
+                            ),
+                        )
+                        if side == "buy":
+                            prev_qty = int(positions.get(ticker, {}).get("qty", 0))
+                            prev_avg = float(positions.get(ticker, {}).get("avg_cost", 0.0))
+                            new_qty = prev_qty + qty
+                            new_avg = ((prev_qty * prev_avg) + (qty * exec_price)) / new_qty
+                            positions[ticker] = {"qty": new_qty, "avg_cost": new_avg}
+                            cash -= qty * exec_price
+                        else:
+                            prev_qty = int(positions.get(ticker, {}).get("qty", 0))
+                            prev_avg = float(positions.get(ticker, {}).get("avg_cost", 0.0))
+                            new_qty = max(prev_qty - qty, 0)
+                            if new_qty > 0:
+                                positions[ticker] = {"qty": new_qty, "avg_cost": prev_avg}
+                            else:
+                                positions.pop(ticker, None)
+                            cash += qty * exec_price
+
+                        if ticker in positions:
+                            cur.execute(
+                                """
+                                INSERT INTO positions (account_id, ticker, qty, avg_cost, updated_at)
+                                VALUES (%s, %s, %s, %s, %s)
+                                ON CONFLICT (account_id, ticker) DO UPDATE SET
+                                    qty = EXCLUDED.qty,
+                                    avg_cost = EXCLUDED.avg_cost,
+                                    updated_at = EXCLUDED.updated_at
+                                """,
+                                (
+                                    account_id,
+                                    ticker,
+                                    int(positions[ticker]["qty"]),
+                                    Decimal(str(round(positions[ticker]["avg_cost"], 4))),
+                                    published_at,
+                                ),
+                            )
+                        else:
+                            cur.execute(
+                                "DELETE FROM positions WHERE account_id = %s AND ticker = %s",
+                                (account_id, ticker),
+                            )
+                        cur.execute(
+                            "UPDATE accounts SET cash = %s, updated_at = %s WHERE account_id = %s",
+                            (Decimal(str(round(cash, 2))), published_at, account_id),
+                        )
+                conn.commit()
+            print(
+                f"{td} {ticker} {proposal.action.value} qty={proposal.qty} "
+                f"price={exec_price:.2f} approved={approved}"
+            )
+            time.sleep(0.35)
+
+        eod_mv = 0.0
+        for pos_ticker, pos_state in positions.items():
+            pos_bar = _latest_bar_on_or_before(prices, pos_ticker, td)
+            mark = pos_bar["close"] if pos_bar else pos_state["avg_cost"]
+            eod_mv += pos_state["qty"] * mark
+        eod_equity = cash + eod_mv
+        eod_pnl = eod_equity - STARTING_EQUITY
+
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO portfolio_snapshots (account_id, ts, cash, equity, pnl)
+                    VALUES (%s, %s, %s, %s, %s)
+                    ON CONFLICT (account_id, ts) DO UPDATE SET
+                        cash = EXCLUDED.cash,
+                        equity = EXCLUDED.equity,
+                        pnl = EXCLUDED.pnl
+                    """,
+                    (
+                        account_id,
+                        snap_dt,
+                        Decimal(str(round(cash, 2))),
+                        Decimal(str(round(eod_equity, 2))),
+                        Decimal(str(round(eod_pnl, 2))),
+                    ),
+                )
+            conn.commit()
+        print(f"EOD {td}: cash={cash:.2f} equity={eod_equity:.2f} pnl={eod_pnl:+.2f} open_positions={len(positions)}")
+        prev_close_dt = snap_dt
+
+    print(
+        f"replay_complete days={len(trading_days)} calls={calls_used} "
+        f"approved={approved_total} final_equity={eod_equity:.2f} final_pnl={eod_pnl:+.2f}"
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--days", type=int, default=30)
+    parser.add_argument("--max-per-day", type=int, default=3)
+    parser.add_argument("--max-calls", type=int, default=60)
+    parser.add_argument("--no-reset", action="store_true")
+    args = parser.parse_args()
+    replay(
+        days=args.days,
+        max_per_day=args.max_per_day,
+        max_calls=args.max_calls,
+        reset=not args.no_reset,
+    )
+
+
+if __name__ == "__main__":
+    main()
