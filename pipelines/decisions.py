@@ -19,6 +19,8 @@ MODEL_NAME = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 DAILY_CALL_CAP = 100
 DAILY_TRADE_CAP = 5
 MAX_POSITION_PCT = 0.10
+STOP_LOSS_PCT = float(os.environ.get("STOP_LOSS_PCT", "-0.06"))
+TAKE_PROFIT_PCT = float(os.environ.get("TAKE_PROFIT_PCT", "0.10"))
 ALPACA_PAPER_BASE = "https://paper-api.alpaca.markets"
 
 
@@ -164,7 +166,45 @@ def _apply_fill(cur, account_id: int, order_id: int, broker_fill_id: str, ticker
     )
 
 
+def _alpaca_position_qty(ticker: str) -> int:
+    try:
+        resp = requests.get(
+            f"{ALPACA_PAPER_BASE}/v2/positions/{ticker}",
+            headers=_alpaca_headers(),
+            timeout=15,
+        )
+        if resp.status_code == 404:
+            return 0
+        resp.raise_for_status()
+        return int(float(resp.json().get("qty") or 0))
+    except Exception:
+        return 0
+
+
 def submit_paper_order(cur, account_id: int, decision_id: int, ticker: str, side: str, qty: int, ref_price: float):
+    if side == "sell" and _alpaca_position_qty(ticker) < qty:
+        broker_order_id = f"sim-d{decision_id}-{uuid.uuid4().hex[:8]}"
+        final_status = "filled"
+        fill_price = ref_price
+        fill_qty = qty
+        fill_id = f"{broker_order_id}-paper-est"
+        cur.execute(
+            """
+            INSERT INTO orders (
+                account_id, decision_id, broker_order_id, ticker, side, order_type, qty, status
+            )
+            VALUES (%s, %s, %s, %s, %s, 'market', %s, %s)
+            ON CONFLICT (broker_order_id) DO UPDATE SET
+                status = EXCLUDED.status,
+                updated_at = now()
+            RETURNING id
+            """,
+            (account_id, decision_id, broker_order_id, ticker, side, qty, final_status),
+        )
+        order_id = cur.fetchone()[0]
+        _apply_fill(cur, account_id, order_id, fill_id, ticker, side, fill_qty, fill_price)
+        return order_id, broker_order_id, final_status, fill_price
+
     resp = requests.post(
         f"{ALPACA_PAPER_BASE}/v2/orders",
         headers=_alpaca_headers(),
@@ -371,12 +411,94 @@ def run_batch(limit: int = 5, execute_orders: bool = True, max_position_pct: flo
     return results
 
 
+def evaluate_risk_exits(
+    execute_orders: bool = True,
+    stop_loss_pct: float = STOP_LOSS_PCT,
+    take_profit_pct: float = TAKE_PROFIT_PCT,
+):
+    triggered = []
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT account_id FROM accounts WHERE name = 'main'")
+            acc = cur.fetchone()
+            if acc is None:
+                return triggered
+            account_id = acc[0]
+            kill_switch = get_kill_switch(cur)
+            cur.execute(
+                "SELECT ticker, qty, avg_cost FROM positions WHERE account_id = %s AND qty > 0 ORDER BY ticker",
+                (account_id,),
+            )
+            open_positions = cur.fetchall()
+            for ticker, qty_val, avg_val in open_positions:
+                qty = int(qty_val)
+                avg_cost = float(avg_val)
+                if avg_cost <= 0 or qty <= 0:
+                    continue
+                price = get_latest_price(cur, ticker)
+                pnl_pct = (price - avg_cost) / avg_cost
+                rule = None
+                if pnl_pct <= stop_loss_pct:
+                    rule = "stop_loss"
+                    reasoning = (
+                        f"Stop-loss triggered at {pnl_pct * 100:.2f}% "
+                        f"(threshold {stop_loss_pct * 100:.2f}%, last ${price:.2f} vs avg ${avg_cost:.2f})."
+                    )
+                elif pnl_pct >= take_profit_pct:
+                    rule = "take_profit"
+                    reasoning = (
+                        f"Take-profit triggered at +{pnl_pct * 100:.2f}% "
+                        f"(threshold +{take_profit_pct * 100:.2f}%, last ${price:.2f} vs avg ${avg_cost:.2f})."
+                    )
+                if rule is None:
+                    continue
+                checks = {
+                    "kill_switch_off": not kill_switch,
+                    "sell_shares_available": qty > 0,
+                    rule: True,
+                }
+                approved = (not kill_switch) and qty > 0
+                cur.execute(
+                    """
+                    INSERT INTO decisions (
+                        news_id, ticker, action, qty, reasoning, model, approved, guardrail_checks
+                    )
+                    VALUES (NULL, %s, 'sell', %s, %s, 'risk_rules', %s, %s)
+                    RETURNING id
+                    """,
+                    (ticker, qty, reasoning, approved, json.dumps(checks)),
+                )
+                decision_id = cur.fetchone()[0]
+                order_info = None
+                if approved and execute_orders:
+                    order_info = submit_paper_order(
+                        cur=cur,
+                        account_id=account_id,
+                        decision_id=decision_id,
+                        ticker=ticker,
+                        side="sell",
+                        qty=qty,
+                        ref_price=price,
+                    )
+                print(
+                    f"risk_exit decision_id={decision_id} ticker={ticker} rule={rule} "
+                    f"qty={qty} pnl_pct={pnl_pct * 100:+.2f}% approved={approved} order={order_info}"
+                )
+                triggered.append((decision_id, ticker, rule, approved))
+        conn.commit()
+    return triggered
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--limit", type=int, default=5)
     parser.add_argument("--no-execute", action="store_true")
     parser.add_argument("--max-position-pct", type=float, default=MAX_POSITION_PCT)
+    parser.add_argument("--risk-only", action="store_true")
     args = parser.parse_args()
+    evaluate_risk_exits(execute_orders=not args.no_execute)
+    if args.risk_only:
+        return
     run_batch(
         limit=args.limit,
         execute_orders=not args.no_execute,

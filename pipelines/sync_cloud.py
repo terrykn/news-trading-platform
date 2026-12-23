@@ -9,7 +9,7 @@ from dotenv import load_dotenv
 from common.db import get_conn, run_sql_file
 from common.seed import seed_all
 from common.watchlist import WATCHLIST
-from pipelines.decisions import run_batch
+from pipelines.decisions import evaluate_risk_exits, run_batch
 from pipelines.dq_checks import run_checks
 from pipelines.jobs_daily_bars import load_bars
 from pipelines.jobs_sec_filings import load_filings
@@ -132,6 +132,7 @@ def main():
         load_filings()
 
     run_checks()
+    evaluate_risk_exits()
     if args.decision_limit > 0:
         run_batch(limit=args.decision_limit)
     compute_pnl()

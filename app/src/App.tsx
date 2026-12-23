@@ -874,7 +874,11 @@ export function App() {
                         <div className="mt-3 flex flex-wrap items-center gap-2">
                           {d.approved ? (
                             <span className="font-mono text-xs text-ink-muted">
-                              All guardrails passed
+                              {d.guardrail_checks.stop_loss
+                                ? "Stop-loss exit"
+                                : d.guardrail_checks.take_profit
+                                  ? "Take-profit exit"
+                                  : "All guardrails passed"}
                             </span>
                           ) : (
                             failedChecks.map(([name]) => (
