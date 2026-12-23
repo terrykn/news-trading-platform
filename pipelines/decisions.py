@@ -2,6 +2,7 @@ import argparse
 import json
 import os
 import time
+import uuid
 from decimal import Decimal
 from enum import Enum
 
@@ -173,7 +174,7 @@ def submit_paper_order(cur, account_id: int, decision_id: int, ticker: str, side
             "side": side,
             "type": "market",
             "time_in_force": "day",
-            "client_order_id": f"newsflow-d{decision_id}",
+            "client_order_id": f"newsflow-d{decision_id}-{uuid.uuid4().hex[:8]}",
         },
         timeout=30,
     )
