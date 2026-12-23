@@ -5,7 +5,9 @@ from datetime import date, timedelta
 import requests
 
 from common.db import get_conn
-from common.watchlist import WATCHLIST
+from common.watchlist import BENCHMARK_TICKER, WATCHLIST
+
+BAR_SYMBOLS = WATCHLIST + [BENCHMARK_TICKER]
 
 
 def _headers():
@@ -20,7 +22,7 @@ def fetch_bars(start_day: date, end_day: date):
     page_token = None
     while True:
         params = {
-            "symbols": ",".join(WATCHLIST),
+            "symbols": ",".join(BAR_SYMBOLS),
             "timeframe": "1Day",
             "start": start_day.isoformat(),
             "end": (end_day + timedelta(days=1)).isoformat(),
@@ -52,7 +54,7 @@ def load_bars(day: date, lookback_days: int = 0):
     with get_conn() as conn:
         with conn.cursor() as cur:
             for ticker, bar_list in bars.items():
-                if ticker not in WATCHLIST:
+                if ticker not in BAR_SYMBOLS:
                     continue
                 for b in bar_list:
                     trade_date = date.fromisoformat(b["t"][:10])

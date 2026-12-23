@@ -15,8 +15,10 @@ from common.watchlist import WATCHLIST
 from pipelines.decisions import (
     MAX_POSITION_PCT,
     MODEL_NAME,
+    STOP_LOSS_COOLDOWN_DAYS,
     STOP_LOSS_PCT,
     TAKE_PROFIT_PCT,
+    TREND_SMA_WINDOW,
     Proposal,
     evaluate_guardrails,
 )
@@ -114,19 +116,38 @@ def _load_price_table(cur, start_date: date):
         WHERE trade_date >= %s
         ORDER BY trade_date ASC, ticker ASC
         """,
-        (start_date - timedelta(days=7),),
+        (start_date - timedelta(days=40),),
     )
     prices = {}
+    history_by_ticker: dict[str, list[tuple[date, float]]] = {}
     trading_days = set()
     for ticker, td, op, cl, vw in cur.fetchall():
+        close_f = float(cl)
         prices[(ticker, td)] = {
             "open": float(op),
-            "close": float(cl),
-            "vwap": float(vw) if vw is not None else float(cl),
+            "close": close_f,
+            "vwap": float(vw) if vw is not None else close_f,
         }
-        if td >= start_date:
+        history_by_ticker.setdefault(ticker, []).append((td, close_f))
+        if td >= start_date and ticker in WATCHLIST:
             trading_days.add(td)
-    return prices, sorted(trading_days)
+    return prices, history_by_ticker, sorted(trading_days)
+
+
+def _historical_price_context(
+    history_by_ticker: dict[str, list[tuple[date, float]]],
+    ticker: str,
+    target_day: date,
+    window: int = TREND_SMA_WINDOW,
+):
+    series = [cl for td, cl in history_by_ticker.get(ticker, []) if td < target_day]
+    if not series:
+        return None, None, None
+    recent = series[-window:]
+    sma = sum(recent) / len(recent) if len(recent) >= 5 else None
+    ret_5d = ((series[-1] - series[-6]) / series[-6] * 100.0) if len(series) >= 6 and series[-6] > 0 else None
+    ret_20d = ((series[-1] - series[-21]) / series[-21] * 100.0) if len(series) >= 21 and series[-21] > 0 else None
+    return sma, ret_5d, ret_20d
 
 
 def _latest_bar_on_or_before(prices: dict, ticker: str, target_day: date):
@@ -283,7 +304,7 @@ def replay(
     seed_all()
     today = date.today()
     start_date = today - timedelta(days=days)
-    load_bars(today, lookback_days=days + 10)
+    load_bars(today, lookback_days=days + 40)
     backfill_news(days=days)
 
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
@@ -295,7 +316,7 @@ def replay(
             else:
                 cur.execute("SELECT account_id FROM accounts WHERE name = 'main'")
                 account_id = cur.fetchone()[0]
-            prices, trading_days = _load_price_table(cur, start_date)
+            prices, history_by_ticker, trading_days = _load_price_table(cur, start_date)
         conn.commit()
 
     if not trading_days:
@@ -304,6 +325,7 @@ def replay(
 
     cash = STARTING_EQUITY
     positions: dict[str, dict[str, float]] = {}
+    last_stop_loss_day: dict[str, date] = {}
     calls_used = 0
     approved_total = 0
     risk_exits_total = 0
@@ -360,17 +382,29 @@ def replay(
                 invested_mv += pos_state["qty"] * mark
             equity_now = cash + invested_mv
             cur_pos_qty = int(positions.get(ticker, {}).get("qty", 0))
+            sma20, ret_5d, ret_20d = _historical_price_context(history_by_ticker, ticker, td)
+            last_sl = last_stop_loss_day.get(ticker)
+            in_cooldown = last_sl is not None and (td - last_sl).days < STOP_LOSS_COOLDOWN_DAYS
+            ctx_parts = []
+            if ret_5d is not None:
+                ctx_parts.append(f"5d return: {ret_5d:+.2f}%")
+            if ret_20d is not None:
+                ctx_parts.append(f"20d return: {ret_20d:+.2f}%")
+            if sma20 is not None:
+                ctx_parts.append(f"20d SMA: ${sma20:.2f}")
+            trend_line = f"Recent trend: {', '.join(ctx_parts)}\n" if ctx_parts else ""
 
             prompt = (
                 f"Date: {td.isoformat()}\n"
                 f"Ticker: {ticker}\n"
                 f"Price: ${exec_price:.2f}\n"
+                f"{trend_line}"
                 f"Current position: {cur_pos_qty} shares\n"
                 f"Available cash: ${cash:.2f}, Portfolio equity: ${equity_now:.2f}\n"
                 f"Headline: {headline}\n"
                 "Evaluate this breaking headline using only the information above. "
                 "Propose action (buy, sell, or hold), integer share quantity (1-25 for buy/sell, 0 for hold), "
-                "and concise reasoning grounded only in the headline."
+                "and concise reasoning grounded in the headline and recent price trend."
             )
             proposal = _propose_with_retry(client, prompt)
             calls_used += 1
@@ -385,6 +419,8 @@ def replay(
                 approved_trades_today=approved_today,
                 kill_switch=False,
                 max_position_pct=MAX_POSITION_PCT,
+                sma20=sma20,
+                in_cooldown=in_cooldown,
             )
 
             with get_conn() as conn:
@@ -492,6 +528,8 @@ def replay(
                 conn.commit()
             approved_total += 1
             risk_exits_total += 1
+            if rule == "stop_loss":
+                last_stop_loss_day[pos_ticker] = td
             print(
                 f"{td} {pos_ticker} RISK_EXIT {rule} qty={qty} close={close_price:.2f} pnl={pnl_pct * 100:+.2f}%",
                 flush=True,

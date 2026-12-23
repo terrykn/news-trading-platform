@@ -46,6 +46,8 @@ export interface SnapshotPoint {
   cash: number;
   equity: number;
   pnl: number;
+  benchmark_equity?: number | null;
+  benchmark_pnl?: number | null;
 }
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {

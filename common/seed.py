@@ -1,5 +1,5 @@
 from common.db import get_conn
-from common.watchlist import WATCHLIST_COMPANIES
+from common.watchlist import BENCHMARK_COMPANY, BENCHMARK_TICKER, WATCHLIST_COMPANIES
 
 
 def seed_all():
@@ -17,6 +17,16 @@ def seed_all():
                     """,
                     (ticker, company_name),
                 )
+            cur.execute(
+                """
+                INSERT INTO tickers (ticker, company_name, is_watchlist)
+                VALUES (%s, %s, FALSE)
+                ON CONFLICT (ticker) DO UPDATE SET
+                    company_name = EXCLUDED.company_name,
+                    updated_at = now()
+                """,
+                (BENCHMARK_TICKER, BENCHMARK_COMPANY),
+            )
             cur.execute(
                 """
                 INSERT INTO accounts (name, broker, cash)

@@ -62,6 +62,8 @@ const GUARDRAIL_LABELS: Record<string, string> = {
   position_limit: "Position limit",
   cash_available: "Insufficient cash",
   sell_shares_available: "Insufficient shares",
+  trend_filter: "Downtrend filter",
+  cooldown_clear: "Stop-loss cooldown",
 };
 
 const FILTER_LABELS: Record<DecisionFilter, string> = {
@@ -126,14 +128,16 @@ function BrandMark() {
 interface EquityTooltipProps {
   active?: boolean;
   payload?: Array<{ payload: ChartPoint }>;
+  showBenchmark?: boolean;
 }
 
-function EquityTooltip({ active, payload }: EquityTooltipProps) {
+function EquityTooltip({ active, payload, showBenchmark = false }: EquityTooltipProps) {
   if (!active || !payload || payload.length === 0) {
     return null;
   }
   const point = payload[0].payload;
   const pnlUp = point.pnl >= 0;
+  const benchPnl = point.benchmark_pnl ?? null;
 
   return (
     <div className="rounded-control border border-white/[0.12] bg-surface-card px-3 py-2 text-xs">
@@ -149,6 +153,19 @@ function EquityTooltip({ active, payload }: EquityTooltipProps) {
             {formatSignedCurrency(point.pnl)}
           </span>
         </div>
+        {showBenchmark && point.benchmark_equity != null && (
+          <div className="flex items-center justify-between gap-6 border-t border-white/[0.06] pt-1">
+            <span className="text-ink-muted">S&amp;P 500</span>
+            <span className="text-ink-secondary">
+              {formatCurrency(point.benchmark_equity)}
+              {benchPnl != null && (
+                <span className="ml-1.5 text-ink-muted">
+                  ({formatSignedPercent((benchPnl / STARTING_EQUITY) * 100)})
+                </span>
+              )}
+            </span>
+          </div>
+        )}
         <div className="flex items-center justify-between gap-6">
           <span className="text-ink-secondary">Cash</span>
           <span className="text-ink-secondary">{formatCurrency(point.cash)}</span>
@@ -168,6 +185,7 @@ export function App() {
   const [togglingKill, setTogglingKill] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<DecisionFilter>("all");
+  const [showBenchmark, setShowBenchmark] = useState(true);
   const [adminKey, setAdminKey] = useState<string>(
     () => window.sessionStorage.getItem("nf_admin_key") ?? ""
   );
@@ -294,8 +312,16 @@ export function App() {
     if (chartData.length === 0) {
       return buildNiceScale([]);
     }
-    return buildNiceScale(chartData.map((d) => d.equity).concat(STARTING_EQUITY));
-  }, [chartData]);
+    const vals = chartData.map((d) => d.equity).concat(STARTING_EQUITY);
+    if (showBenchmark) {
+      for (const d of chartData) {
+        if (d.benchmark_equity != null) {
+          vals.push(d.benchmark_equity);
+        }
+      }
+    }
+    return buildNiceScale(vals);
+  }, [chartData, showBenchmark]);
 
   const totalMarketValue = useMemo(
     () => positions.reduce((acc, p) => acc + p.market_value, 0),
@@ -325,8 +351,6 @@ export function App() {
             <span className="text-base font-medium leading-none tracking-[-0.01em] text-ink-primary">
               NewsFlow
             </span>
-            <span className="h-4 w-px bg-white/[0.1]" aria-hidden="true" />
-            <span className="text-[13px] text-ink-muted">Paper portfolio</span>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -569,16 +593,39 @@ export function App() {
         <section className="grid grid-cols-1 gap-6 lg:grid-cols-12">
           <div className="space-y-6 lg:col-span-8">
             <Card>
-              <CardHeader className="flex flex-row items-baseline justify-between gap-4 pb-4">
+              <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-4 pb-4">
                 <div>
                   <CardTitle>Equity history</CardTitle>
                   <p className="mt-1 text-xs text-ink-muted">
-                    Intraday portfolio valuation against {formatCurrency(STARTING_EQUITY)} starting capital
+                    Portfolio valuation against {formatCurrency(STARTING_EQUITY)} starting capital
                   </p>
                 </div>
-                <span className="shrink-0 font-mono text-xs tabular-nums text-ink-muted">
-                  {snapshots.length} {snapshots.length === 1 ? "snapshot" : "snapshots"}
-                </span>
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={showBenchmark}
+                    onClick={() => setShowBenchmark((prev) => !prev)}
+                    className={cn(
+                      "inline-flex items-center gap-2 rounded-control border px-2.5 py-1 font-mono text-xs transition-[color,background-color,border-color] duration-150 ease-desk focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-signal-accent/70",
+                      showBenchmark
+                        ? "border-white/[0.14] bg-surface-raised text-ink-primary"
+                        : "border-white/[0.06] bg-transparent text-ink-muted hover:border-white/[0.12] hover:text-ink-secondary"
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        "h-0 w-3.5 border-t border-dashed",
+                        showBenchmark ? "border-white/60" : "border-white/25"
+                      )}
+                      aria-hidden="true"
+                    />
+                    S&amp;P 500
+                  </button>
+                  <span className="shrink-0 font-mono text-xs tabular-nums text-ink-muted">
+                    {snapshots.length} {snapshots.length === 1 ? "snapshot" : "snapshots"}
+                  </span>
+                </div>
               </CardHeader>
               <CardContent>
                 <div className="h-[320px] w-full">
@@ -636,8 +683,26 @@ export function App() {
                             stroke: "rgba(224, 164, 88, 0.45)",
                             strokeWidth: 1,
                           }}
-                          content={<EquityTooltip />}
+                          content={<EquityTooltip showBenchmark={showBenchmark} />}
                         />
+                        {showBenchmark && (
+                          <Area
+                            type="monotone"
+                            dataKey="benchmark_equity"
+                            stroke="rgba(237, 237, 237, 0.36)"
+                            strokeWidth={1.35}
+                            strokeDasharray="4 4"
+                            fill="none"
+                            dot={false}
+                            activeDot={{
+                              r: 3,
+                              fill: "rgba(237, 237, 237, 0.65)",
+                              stroke: "#19191b",
+                              strokeWidth: 1.5,
+                            }}
+                            isAnimationActive={false}
+                          />
+                        )}
                         <Area
                           type="monotone"
                           dataKey="equity"

@@ -21,6 +21,8 @@ DAILY_TRADE_CAP = 5
 MAX_POSITION_PCT = 0.10
 STOP_LOSS_PCT = float(os.environ.get("STOP_LOSS_PCT", "-0.06"))
 TAKE_PROFIT_PCT = float(os.environ.get("TAKE_PROFIT_PCT", "0.10"))
+STOP_LOSS_COOLDOWN_DAYS = int(os.environ.get("STOP_LOSS_COOLDOWN_DAYS", "7"))
+TREND_SMA_WINDOW = int(os.environ.get("TREND_SMA_WINDOW", "20"))
 ALPACA_PAPER_BASE = "https://paper-api.alpaca.markets"
 
 
@@ -91,6 +93,43 @@ def get_latest_price(cur, ticker: str) -> float:
     return 100.0
 
 
+def get_price_context(cur, ticker: str, window: int = TREND_SMA_WINDOW):
+    cur.execute(
+        """
+        SELECT close
+        FROM daily_bars
+        WHERE ticker = %s
+        ORDER BY trade_date DESC
+        LIMIT %s
+        """,
+        (ticker, window + 1),
+    )
+    closes = [float(r[0]) for r in cur.fetchall()]
+    if not closes:
+        return None, None, None
+    recent = closes[:window]
+    sma = sum(recent) / len(recent) if len(recent) >= 5 else None
+    ret_5d = ((closes[0] - closes[5]) / closes[5] * 100.0) if len(closes) > 5 and closes[5] > 0 else None
+    ret_20d = ((closes[0] - closes[-1]) / closes[-1] * 100.0) if len(closes) > 10 and closes[-1] > 0 else None
+    return sma, ret_5d, ret_20d
+
+
+def has_recent_stop_loss(cur, ticker: str, cooldown_days: int = STOP_LOSS_COOLDOWN_DAYS) -> bool:
+    cur.execute(
+        """
+        SELECT 1
+        FROM decisions
+        WHERE ticker = %s
+          AND approved = TRUE
+          AND (guardrail_checks->>'stop_loss')::boolean = TRUE
+          AND created_at >= now() - (%s || ' days')::interval
+        LIMIT 1
+        """,
+        (ticker, str(cooldown_days)),
+    )
+    return cur.fetchone() is not None
+
+
 def evaluate_guardrails(
     action: Action,
     qty: int,
@@ -101,6 +140,8 @@ def evaluate_guardrails(
     approved_trades_today: int,
     kill_switch: bool,
     max_position_pct: float = MAX_POSITION_PCT,
+    sma20: float | None = None,
+    in_cooldown: bool = False,
 ):
     proposed_notional = max(qty, 0) * price
     projected_qty = current_position_qty + qty if action == Action.buy else max(current_position_qty - qty, 0)
@@ -113,6 +154,8 @@ def evaluate_guardrails(
         "position_limit": projected_notional <= max_position_pct * equity,
         "cash_available": True if action != Action.buy else proposed_notional <= cash,
         "sell_shares_available": True if action != Action.sell else qty <= current_position_qty,
+        "trend_filter": True if (action != Action.buy or sma20 is None) else price >= sma20,
+        "cooldown_clear": True if action != Action.buy else not in_cooldown,
     }
     return all(checks.values()), checks
 
@@ -304,15 +347,26 @@ def decide_for_headline(
             approved_today = cur.fetchone()[0]
             kill_switch = get_kill_switch(cur)
             ref_price = get_latest_price(cur, ticker)
+            sma20, ret_5d, ret_20d = get_price_context(cur, ticker)
+            in_cooldown = has_recent_stop_loss(cur, ticker)
+            ctx_parts = []
+            if ret_5d is not None:
+                ctx_parts.append(f"5d return: {ret_5d:+.2f}%")
+            if ret_20d is not None:
+                ctx_parts.append(f"20d return: {ret_20d:+.2f}%")
+            if sma20 is not None:
+                ctx_parts.append(f"20d SMA: ${sma20:.2f}")
+            trend_line = f"Recent trend: {', '.join(ctx_parts)}\n" if ctx_parts else ""
 
             prompt = (
                 f"Ticker: {ticker}\n"
                 f"Latest price: ${ref_price:.2f}\n"
+                f"{trend_line}"
                 f"Current position: {current_pos_qty} shares\n"
                 f"Available cash: ${cash:.2f}, Portfolio equity: ${equity:.2f}\n"
                 f"Headline: {headline}\n"
                 "Propose action (buy, sell, or hold), integer share quantity (1-25 for buy/sell, 0 for hold), "
-                "and concise reasoning grounded only in the headline."
+                "and concise reasoning grounded in the headline and recent price trend."
             )
             resp = client.models.generate_content(
                 model=MODEL_NAME,
@@ -336,6 +390,8 @@ def decide_for_headline(
                 approved_trades_today=approved_today,
                 kill_switch=kill_switch,
                 max_position_pct=max_position_pct,
+                sma20=sma20,
+                in_cooldown=in_cooldown,
             )
 
             cur.execute(

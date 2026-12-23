@@ -221,16 +221,49 @@ def snapshots(limit: int = 100):
                 (safe_limit,),
             )
             rows = cur.fetchall()
+            cur.execute(
+                """
+                SELECT trade_date, close
+                FROM daily_bars
+                WHERE ticker = 'SPY'
+                ORDER BY trade_date ASC
+                """
+            )
+            spy_rows = cur.fetchall()
     rows.reverse()
-    return [
-        {
-            "ts": r[0].isoformat(),
-            "cash": round(float(r[1]), 2),
-            "equity": round(float(r[2]), 2),
-            "pnl": round(float(r[3]), 2),
-        }
-        for r in rows
-    ]
+
+    def spy_close_for(target_date):
+        matched = None
+        for td, cl in spy_rows:
+            if td <= target_date:
+                matched = float(cl)
+            else:
+                break
+        if matched is None and spy_rows:
+            return float(spy_rows[0][1])
+        return matched
+
+    base_spy = spy_close_for(rows[0][0].date()) if rows and spy_rows else None
+    result = []
+    for r in rows:
+        bench_equity = None
+        bench_pnl = None
+        if base_spy and base_spy > 0:
+            cur_spy = spy_close_for(r[0].date())
+            if cur_spy is not None:
+                bench_equity = round(STARTING_EQUITY * (cur_spy / base_spy), 2)
+                bench_pnl = round(bench_equity - STARTING_EQUITY, 2)
+        result.append(
+            {
+                "ts": r[0].isoformat(),
+                "cash": round(float(r[1]), 2),
+                "equity": round(float(r[2]), 2),
+                "pnl": round(float(r[3]), 2),
+                "benchmark_equity": bench_equity,
+                "benchmark_pnl": bench_pnl,
+            }
+        )
+    return result
 
 
 class KillSwitchPayload(BaseModel):
