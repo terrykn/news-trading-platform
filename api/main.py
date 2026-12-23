@@ -41,7 +41,20 @@ def portfolio():
         with conn.cursor() as cur:
             kill_switch = _read_kill_switch(cur)
             cur.execute("SELECT account_id, name, broker, cash FROM accounts WHERE name = 'main'")
-            account_id, account_name, broker, account_cash = cur.fetchone()
+            acc = cur.fetchone()
+            if acc is None:
+                return {
+                    "account": "main",
+                    "broker": "alpaca_paper",
+                    "cash": STARTING_EQUITY,
+                    "equity": STARTING_EQUITY,
+                    "pnl": 0.0,
+                    "pnl_pct": 0.0,
+                    "positions_count": 0,
+                    "kill_switch": kill_switch,
+                    "ts": None,
+                }
+            account_id, account_name, broker, account_cash = acc
             cur.execute(
                 """
                 SELECT ts, cash, equity, pnl

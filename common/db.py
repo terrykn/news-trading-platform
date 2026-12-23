@@ -18,8 +18,11 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 
 
 def get_conn():
-    database_url = os.environ.get("DATABASE_URL")
+    database_url = os.environ.get("DATABASE_URL", "").strip()
     if database_url:
+        if "sslmode=" not in database_url and "localhost" not in database_url and "127.0.0.1" not in database_url:
+            sep = "&" if "?" in database_url else "?"
+            database_url = f"{database_url}{sep}sslmode=require"
         if _IS_PSYCOPG3:
             return _db_driver.connect(database_url, prepare_threshold=None)
         return _db_driver.connect(database_url)
