@@ -26,64 +26,93 @@ def _alpaca_headers():
 
 
 def ingest_news_direct(limit: int = 50):
-    resp = requests.get(
-        "https://data.alpaca.markets/v1beta1/news",
-        headers=_alpaca_headers(),
-        params={"symbols": ",".join(WATCHLIST), "limit": limit, "sort": "desc"},
-        timeout=30,
-    )
-    resp.raise_for_status()
-    inserted = 0
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            for item in resp.json().get("news", []):
-                for symbol in item.get("symbols", []):
-                    ticker = symbol.upper()
-                    if ticker not in WATCHLIST:
-                        continue
-                    cur.execute(
-                        """
-                        INSERT INTO raw_news (
-                            id, ticker, headline, summary, source, author, url, published_at, updated_at, payload
-                        )
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                        ON CONFLICT (id, ticker) DO NOTHING
-                        """,
-                        (
-                            int(item["id"]),
-                            ticker,
-                            item["headline"],
-                            item.get("summary"),
-                            item.get("source"),
-                            item.get("author"),
-                            item.get("url"),
-                            item["created_at"],
-                            item.get("updated_at"),
-                            json.dumps(item),
-                        ),
-                    )
-                    inserted += cur.rowcount
-        conn.commit()
-    print(f"direct_news_inserted={inserted}")
-    return inserted
-
-
-def ingest_prices_direct():
-    resp = requests.get(
-        "https://data.alpaca.markets/v2/stocks/bars/latest",
-        headers=_alpaca_headers(),
-        params={"symbols": ",".join(WATCHLIST), "feed": "iex"},
-        timeout=30,
-    )
-    resp.raise_for_status()
-    inserted = 0
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            for symbol, bar in resp.json().get("bars", {}).items():
+    batch_size = 25
+    records = []
+    seen_keys = set()
+    for idx in range(0, len(WATCHLIST), batch_size):
+        chunk = WATCHLIST[idx : idx + batch_size]
+        resp = requests.get(
+            "https://data.alpaca.markets/v1beta1/news",
+            headers=_alpaca_headers(),
+            params={"symbols": ",".join(chunk), "limit": limit, "sort": "desc"},
+            timeout=30,
+        )
+        resp.raise_for_status()
+        for item in resp.json().get("news", []):
+            for symbol in item.get("symbols", []):
                 ticker = symbol.upper()
                 if ticker not in WATCHLIST:
                     continue
-                cur.execute(
+                key = (int(item["id"]), ticker)
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                records.append(
+                    (
+                        key[0],
+                        ticker,
+                        item["headline"],
+                        item.get("summary"),
+                        item.get("source"),
+                        item.get("author"),
+                        item.get("url"),
+                        item["created_at"],
+                        item.get("updated_at"),
+                        json.dumps(item),
+                    )
+                )
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            if records:
+                cur.executemany(
+                    """
+                    INSERT INTO raw_news (
+                        id, ticker, headline, summary, source, author, url, published_at, updated_at, payload
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (id, ticker) DO NOTHING
+                    """,
+                    records,
+                )
+        conn.commit()
+    print(f"direct_news_fetched={len(records)}")
+    return len(records)
+
+
+def ingest_prices_direct():
+    batch_size = 25
+    records = []
+    for idx in range(0, len(WATCHLIST), batch_size):
+        chunk = WATCHLIST[idx : idx + batch_size]
+        resp = requests.get(
+            "https://data.alpaca.markets/v2/stocks/bars/latest",
+            headers=_alpaca_headers(),
+            params={"symbols": ",".join(chunk), "feed": "iex"},
+            timeout=30,
+        )
+        resp.raise_for_status()
+        for symbol, bar in resp.json().get("bars", {}).items():
+            ticker = symbol.upper()
+            if ticker not in WATCHLIST:
+                continue
+            records.append(
+                (
+                    ticker,
+                    bar["t"],
+                    bar["o"],
+                    bar["h"],
+                    bar["l"],
+                    bar["c"],
+                    bar["v"],
+                    bar.get("n"),
+                    bar.get("vw"),
+                    json.dumps(bar),
+                )
+            )
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            if records:
+                cur.executemany(
                     """
                     INSERT INTO raw_prices (
                         ticker, ts, open, high, low, close, volume, trade_count, vwap, payload
@@ -91,23 +120,11 @@ def ingest_prices_direct():
                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT (ticker, ts) DO NOTHING
                     """,
-                    (
-                        ticker,
-                        bar["t"],
-                        bar["o"],
-                        bar["h"],
-                        bar["l"],
-                        bar["c"],
-                        bar["v"],
-                        bar.get("n"),
-                        bar.get("vw"),
-                        json.dumps(bar),
-                    ),
+                    records,
                 )
-                inserted += cur.rowcount
         conn.commit()
-    print(f"direct_prices_inserted={inserted}")
-    return inserted
+    print(f"direct_prices_fetched={len(records)}")
+    return len(records)
 
 
 def main():

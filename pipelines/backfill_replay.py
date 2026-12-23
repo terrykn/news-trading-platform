@@ -40,57 +40,68 @@ def backfill_news(days: int = 90, per_chunk_limit: int = 50):
     start_dt = end_dt - timedelta(days=days)
     chunk_days = 5 if days > 45 else 3
     cursor = start_dt
-    total_inserted = 0
+    batch_size = 25
+    records = []
+    seen_keys = set()
+    while cursor < end_dt:
+        chunk_end = min(cursor + timedelta(days=chunk_days), end_dt)
+        for idx in range(0, len(WATCHLIST), batch_size):
+            symbols_chunk = WATCHLIST[idx : idx + batch_size]
+            resp = requests.get(
+                "https://data.alpaca.markets/v1beta1/news",
+                headers=_alpaca_headers(),
+                params={
+                    "symbols": ",".join(symbols_chunk),
+                    "start": cursor.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "end": chunk_end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "limit": per_chunk_limit,
+                    "sort": "desc",
+                },
+                timeout=30,
+            )
+            resp.raise_for_status()
+            for item in resp.json().get("news", []):
+                for symbol in item.get("symbols", []):
+                    ticker = symbol.upper()
+                    if ticker not in WATCHLIST:
+                        continue
+                    key = (int(item["id"]), ticker)
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                    records.append(
+                        (
+                            key[0],
+                            ticker,
+                            item["headline"],
+                            item.get("summary"),
+                            item.get("source"),
+                            item.get("author"),
+                            item.get("url"),
+                            item["created_at"],
+                            item.get("updated_at"),
+                            json.dumps(item),
+                        )
+                    )
+            time.sleep(0.15)
+        cursor = chunk_end
     with get_conn() as conn:
         with conn.cursor() as cur:
-            while cursor < end_dt:
-                chunk_end = min(cursor + timedelta(days=chunk_days), end_dt)
-                resp = requests.get(
-                    "https://data.alpaca.markets/v1beta1/news",
-                    headers=_alpaca_headers(),
-                    params={
-                        "symbols": ",".join(WATCHLIST),
-                        "start": cursor.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                        "end": chunk_end.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                        "limit": per_chunk_limit,
-                        "sort": "desc",
-                    },
-                    timeout=30,
+            if records:
+                cur.executemany(
+                    """
+                    INSERT INTO raw_news (
+                        id, ticker, headline, summary, source, author, url, published_at, updated_at, payload
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (id, ticker) DO NOTHING
+                    """,
+                    records,
                 )
-                resp.raise_for_status()
-                for item in resp.json().get("news", []):
-                    for symbol in item.get("symbols", []):
-                        ticker = symbol.upper()
-                        if ticker not in WATCHLIST:
-                            continue
-                        cur.execute(
-                            """
-                            INSERT INTO raw_news (
-                                id, ticker, headline, summary, source, author, url, published_at, updated_at, payload
-                            )
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                            ON CONFLICT (id, ticker) DO NOTHING
-                            """,
-                            (
-                                int(item["id"]),
-                                ticker,
-                                item["headline"],
-                                item.get("summary"),
-                                item.get("source"),
-                                item.get("author"),
-                                item.get("url"),
-                                item["created_at"],
-                                item.get("updated_at"),
-                                json.dumps(item),
-                            ),
-                        )
-                        total_inserted += cur.rowcount
-                cursor = chunk_end
-                time.sleep(0.2)
         conn.commit()
     run_sql_file("sql/002_transforms.sql")
-    print(f"backfilled_news_inserted={total_inserted} days={days}", flush=True)
-    return total_inserted
+    print(f"backfilled_news_fetched={len(records)} days={days}", flush=True)
+    return len(records)
 
 
 def _reset_main_account(cur):
@@ -159,7 +170,17 @@ def _latest_bar_on_or_before(prices: dict, ticker: str, target_day: date):
     return None
 
 
-def _select_day_headlines(cur, window_start: datetime, window_end: datetime, max_per_day: int):
+def _select_day_headlines(
+    cur,
+    window_start: datetime,
+    window_end: datetime,
+    max_per_day: int,
+    td: date,
+    prices: dict,
+    history_by_ticker: dict[str, list[tuple[date, float]]],
+    positions: dict[str, dict[str, float]],
+    last_stop_loss_day: dict[str, date],
+):
     cur.execute(
         """
         SELECT news_id, ticker, headline, published_at
@@ -170,15 +191,29 @@ def _select_day_headlines(cur, window_start: datetime, window_end: datetime, max
         (window_start, window_end),
     )
     rows = cur.fetchall()
-    selected = []
+    actionable = []
+    fallback = []
     seen_tickers = set()
     for news_id, ticker, headline, published_at in rows:
         if ticker in seen_tickers:
             continue
-        selected.append((news_id, ticker, headline, published_at))
+        bar = _latest_bar_on_or_before(prices, ticker, td)
+        if bar is None:
+            continue
         seen_tickers.add(ticker)
-        if len(selected) >= max_per_day:
-            break
+        if ticker in positions:
+            actionable.append((news_id, ticker, headline, published_at))
+            continue
+        sma20, _, _ = _historical_price_context(history_by_ticker, ticker, td)
+        last_sl = last_stop_loss_day.get(ticker)
+        in_cd = last_sl is not None and (td - last_sl).days < STOP_LOSS_COOLDOWN_DAYS
+        if (not in_cd) and (sma20 is None or bar["open"] >= sma20):
+            actionable.append((news_id, ticker, headline, published_at))
+        else:
+            fallback.append((news_id, ticker, headline, published_at))
+    selected = actionable[:max_per_day]
+    if len(selected) < max_per_day:
+        selected.extend(fallback[: max_per_day - len(selected)])
     return selected
 
 
@@ -364,7 +399,17 @@ def replay(
 
         with get_conn() as conn:
             with conn.cursor() as cur:
-                day_headlines = _select_day_headlines(cur, prev_close_dt, snap_dt, max_per_day)
+                day_headlines = _select_day_headlines(
+                    cur,
+                    prev_close_dt,
+                    snap_dt,
+                    max_per_day,
+                    td,
+                    prices,
+                    history_by_ticker,
+                    positions,
+                    last_stop_loss_day,
+                )
 
         for news_id, ticker, headline, published_at in day_headlines:
             if calls_used >= max_calls:

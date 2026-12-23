@@ -1,4 +1,5 @@
 from common.db import get_conn
+from common.watchlist import WATCHLIST
 
 
 def record(cur, name: str, passed: bool, detail: str):
@@ -67,8 +68,10 @@ def run_checks():
                 """
             )
             covered = cur.fetchone()[0]
-            coverage_ok = covered >= 8
-            record(cur, "bars_coverage", coverage_ok, f"{covered}/10 watchlist tickers on latest trade_date")
+            watchlist_total = len(WATCHLIST)
+            min_required = max(1, int(watchlist_total * 0.8))
+            coverage_ok = covered >= min_required
+            record(cur, "bars_coverage", coverage_ok, f"{covered}/{watchlist_total} watchlist tickers on latest trade_date")
             results["bars_coverage"] = coverage_ok
 
             cur.execute(

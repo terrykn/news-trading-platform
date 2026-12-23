@@ -25,36 +25,39 @@ def build_producer():
 
 
 def poll_prices(producer: Producer):
-    resp = requests.get(
-        "https://data.alpaca.markets/v2/stocks/bars/latest",
-        headers=_headers(),
-        params={"symbols": ",".join(WATCHLIST), "feed": "iex"},
-        timeout=30,
-    )
-    resp.raise_for_status()
     sent = 0
-    for symbol, bar in resp.json().get("bars", {}).items():
-        ticker = symbol.upper()
-        if ticker not in WATCHLIST:
-            continue
-        event = {
-            "ticker": ticker,
-            "ts": bar["t"],
-            "open": bar["o"],
-            "high": bar["h"],
-            "low": bar["l"],
-            "close": bar["c"],
-            "volume": bar["v"],
-            "trade_count": bar.get("n"),
-            "vwap": bar.get("vw"),
-            "payload": bar,
-        }
-        producer.produce(
-            "prices.raw",
-            key=ticker.encode("utf-8"),
-            value=json.dumps(event).encode("utf-8"),
+    batch_size = 25
+    for idx in range(0, len(WATCHLIST), batch_size):
+        chunk = WATCHLIST[idx : idx + batch_size]
+        resp = requests.get(
+            "https://data.alpaca.markets/v2/stocks/bars/latest",
+            headers=_headers(),
+            params={"symbols": ",".join(chunk), "feed": "iex"},
+            timeout=30,
         )
-        sent += 1
+        resp.raise_for_status()
+        for symbol, bar in resp.json().get("bars", {}).items():
+            ticker = symbol.upper()
+            if ticker not in WATCHLIST:
+                continue
+            event = {
+                "ticker": ticker,
+                "ts": bar["t"],
+                "open": bar["o"],
+                "high": bar["h"],
+                "low": bar["l"],
+                "close": bar["c"],
+                "volume": bar["v"],
+                "trade_count": bar.get("n"),
+                "vwap": bar.get("vw"),
+                "payload": bar,
+            }
+            producer.produce(
+                "prices.raw",
+                key=ticker.encode("utf-8"),
+                value=json.dumps(event).encode("utf-8"),
+            )
+            sent += 1
     producer.flush()
     print(f"published_prices={sent}")
     return sent

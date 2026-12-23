@@ -449,6 +449,15 @@ def run_batch(limit: int = 5, execute_orders: bool = True, max_position_pct: flo
         with conn.cursor() as cur:
             cur.execute(
                 """
+                SELECT p.ticker
+                FROM positions p
+                JOIN accounts a ON a.account_id = p.account_id AND a.name = 'main'
+                WHERE p.qty > 0
+                """
+            )
+            held_tickers = {r[0] for r in cur.fetchall()}
+            cur.execute(
+                """
                 SELECT n.news_id, n.ticker, n.headline
                 FROM news_events n
                 WHERE NOT EXISTS (
@@ -458,9 +467,24 @@ def run_batch(limit: int = 5, execute_orders: bool = True, max_position_pct: flo
                 ORDER BY n.published_at DESC
                 LIMIT %s
                 """,
-                (limit,),
+                (max(limit * 8, 40),),
             )
-            rows = cur.fetchall()
+            candidates = cur.fetchall()
+            rows = []
+            ticker_actionable_cache: dict[str, bool] = {}
+            for news_id, ticker, headline in candidates:
+                if ticker not in ticker_actionable_cache:
+                    if ticker in held_tickers:
+                        ticker_actionable_cache[ticker] = True
+                    else:
+                        price = get_latest_price(cur, ticker)
+                        sma20, _, _ = get_price_context(cur, ticker)
+                        in_cd = has_recent_stop_loss(cur, ticker)
+                        ticker_actionable_cache[ticker] = (not in_cd) and (sma20 is None or price >= sma20)
+                if ticker_actionable_cache[ticker]:
+                    rows.append((news_id, ticker, headline))
+                    if len(rows) >= limit:
+                        break
     results = []
     for news_id, ticker, headline in rows:
         res = decide_for_headline(
