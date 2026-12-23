@@ -368,14 +368,24 @@ def decide_for_headline(
                 "Propose action (buy, sell, or hold), integer share quantity (1-25 for buy/sell, 0 for hold), "
                 "and concise reasoning grounded in the headline and recent price trend."
             )
-            resp = client.models.generate_content(
-                model=MODEL_NAME,
-                contents=prompt,
-                config={
-                    "response_mime_type": "application/json",
-                    "response_schema": Proposal,
-                },
-            )
+            resp = None
+            last_err = None
+            for attempt in range(3):
+                try:
+                    resp = client.models.generate_content(
+                        model=MODEL_NAME,
+                        contents=prompt,
+                        config={
+                            "response_mime_type": "application/json",
+                            "response_schema": Proposal,
+                        },
+                    )
+                    break
+                except Exception as exc:
+                    last_err = exc
+                    time.sleep(2.0 * (attempt + 1))
+            if resp is None:
+                raise last_err
             proposal: Proposal = resp.parsed
             if proposal is None:
                 proposal = Proposal.model_validate_json(resp.text)
