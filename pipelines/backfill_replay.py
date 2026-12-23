@@ -15,6 +15,8 @@ from common.watchlist import WATCHLIST
 from pipelines.decisions import (
     MAX_POSITION_PCT,
     MODEL_NAME,
+    STOP_LOSS_PCT,
+    TAKE_PROFIT_PCT,
     Proposal,
     evaluate_guardrails,
 )
@@ -31,10 +33,10 @@ def _alpaca_headers():
     }
 
 
-def backfill_news(days: int = 30, per_chunk_limit: int = 50):
+def backfill_news(days: int = 90, per_chunk_limit: int = 50):
     end_dt = datetime.now(timezone.utc)
     start_dt = end_dt - timedelta(days=days)
-    chunk_days = 3
+    chunk_days = 5 if days > 45 else 3
     cursor = start_dt
     total_inserted = 0
     with get_conn() as conn:
@@ -85,7 +87,7 @@ def backfill_news(days: int = 30, per_chunk_limit: int = 50):
                 time.sleep(0.2)
         conn.commit()
     run_sql_file("sql/002_transforms.sql")
-    print(f"backfilled_news_inserted={total_inserted} days={days}")
+    print(f"backfilled_news_inserted={total_inserted} days={days}", flush=True)
     return total_inserted
 
 
@@ -159,7 +161,7 @@ def _select_day_headlines(cur, window_start: datetime, window_end: datetime, max
     return selected
 
 
-def _propose_with_retry(client: genai.Client, prompt: str, attempts: int = 3) -> Proposal:
+def _propose_with_retry(client: genai.Client, prompt: str, attempts: int = 4) -> Proposal:
     last_err = None
     for idx in range(attempts):
         try:
@@ -177,16 +179,111 @@ def _propose_with_retry(client: genai.Client, prompt: str, attempts: int = 3) ->
             return proposal
         except Exception as exc:
             last_err = exc
-            time.sleep(2.0 * (idx + 1))
+            time.sleep(3.0 * (idx + 1))
     raise last_err
 
 
-def replay(days: int = 30, max_per_day: int = 3, max_calls: int = 60, reset: bool = True):
+def _record_simulated_trade(
+    cur,
+    account_id: int,
+    decision_id: int,
+    ticker: str,
+    side: str,
+    qty: int,
+    exec_price: float,
+    trade_dt: datetime,
+    positions: dict[str, dict[str, float]],
+    cash: float,
+) -> float:
+    broker_order_id = f"backfill-d{decision_id}"
+    cur.execute(
+        """
+        INSERT INTO orders (
+            account_id, decision_id, broker_order_id, ticker, side, order_type, qty, status, submitted_at, updated_at
+        )
+        VALUES (%s, %s, %s, %s, %s, 'market', %s, 'filled', %s, %s)
+        ON CONFLICT (broker_order_id) DO NOTHING
+        RETURNING id
+        """,
+        (account_id, decision_id, broker_order_id, ticker, side, qty, trade_dt, trade_dt),
+    )
+    order_id = cur.fetchone()[0]
+    cur.execute(
+        """
+        INSERT INTO fills (order_id, broker_fill_id, ticker, side, qty, price, filled_at)
+        VALUES (%s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (broker_fill_id) DO NOTHING
+        """,
+        (
+            order_id,
+            f"{broker_order_id}-fill",
+            ticker,
+            side,
+            qty,
+            Decimal(str(round(exec_price, 4))),
+            trade_dt,
+        ),
+    )
+    if side == "buy":
+        prev_qty = int(positions.get(ticker, {}).get("qty", 0))
+        prev_avg = float(positions.get(ticker, {}).get("avg_cost", 0.0))
+        new_qty = prev_qty + qty
+        new_avg = ((prev_qty * prev_avg) + (qty * exec_price)) / new_qty
+        positions[ticker] = {"qty": new_qty, "avg_cost": new_avg}
+        cash -= qty * exec_price
+    else:
+        prev_qty = int(positions.get(ticker, {}).get("qty", 0))
+        prev_avg = float(positions.get(ticker, {}).get("avg_cost", 0.0))
+        new_qty = max(prev_qty - qty, 0)
+        if new_qty > 0:
+            positions[ticker] = {"qty": new_qty, "avg_cost": prev_avg}
+        else:
+            positions.pop(ticker, None)
+        cash += qty * exec_price
+
+    if ticker in positions:
+        cur.execute(
+            """
+            INSERT INTO positions (account_id, ticker, qty, avg_cost, updated_at)
+            VALUES (%s, %s, %s, %s, %s)
+            ON CONFLICT (account_id, ticker) DO UPDATE SET
+                qty = EXCLUDED.qty,
+                avg_cost = EXCLUDED.avg_cost,
+                updated_at = EXCLUDED.updated_at
+            """,
+            (
+                account_id,
+                ticker,
+                int(positions[ticker]["qty"]),
+                Decimal(str(round(positions[ticker]["avg_cost"], 4))),
+                trade_dt,
+            ),
+        )
+    else:
+        cur.execute(
+            "DELETE FROM positions WHERE account_id = %s AND ticker = %s",
+            (account_id, ticker),
+        )
+    cur.execute(
+        "UPDATE accounts SET cash = %s, updated_at = %s WHERE account_id = %s",
+        (Decimal(str(round(cash, 2))), trade_dt, account_id),
+    )
+    return cash
+
+
+def replay(
+    days: int = 90,
+    max_per_day: int = 2,
+    max_calls: int = 125,
+    stop_loss_pct: float = STOP_LOSS_PCT,
+    take_profit_pct: float = TAKE_PROFIT_PCT,
+    reset: bool = True,
+):
     run_sql_file("sql/001_schema.sql")
     seed_all()
     today = date.today()
     start_date = today - timedelta(days=days)
-    load_bars(today, lookback_days=days + 7)
+    load_bars(today, lookback_days=days + 10)
     backfill_news(days=days)
 
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
@@ -202,13 +299,14 @@ def replay(days: int = 30, max_per_day: int = 3, max_calls: int = 60, reset: boo
         conn.commit()
 
     if not trading_days:
-        print("no_trading_days_found")
+        print("no_trading_days_found", flush=True)
         return
 
     cash = STARTING_EQUITY
     positions: dict[str, dict[str, float]] = {}
     calls_used = 0
     approved_total = 0
+    risk_exits_total = 0
 
     first_day_open = datetime(
         trading_days[0].year, trading_days[0].month, trading_days[0].day, 14, 30, tzinfo=timezone.utc
@@ -312,91 +410,92 @@ def replay(days: int = 30, max_per_day: int = 3, max_calls: int = 60, reset: boo
                         ),
                     )
                     decision_id = cur.fetchone()[0]
-
                     if approved:
                         approved_today += 1
                         approved_total += 1
-                        side = proposal.action.value
-                        qty = proposal.qty
-                        broker_order_id = f"backfill-d{decision_id}"
-                        cur.execute(
-                            """
-                            INSERT INTO orders (
-                                account_id, decision_id, broker_order_id, ticker, side, order_type, qty, status, submitted_at, updated_at
-                            )
-                            VALUES (%s, %s, %s, %s, %s, 'market', %s, 'filled', %s, %s)
-                            ON CONFLICT (broker_order_id) DO NOTHING
-                            RETURNING id
-                            """,
-                            (account_id, decision_id, broker_order_id, ticker, side, qty, published_at, published_at),
-                        )
-                        order_id = cur.fetchone()[0]
-                        cur.execute(
-                            """
-                            INSERT INTO fills (order_id, broker_fill_id, ticker, side, qty, price, filled_at)
-                            VALUES (%s, %s, %s, %s, %s, %s, %s)
-                            ON CONFLICT (broker_fill_id) DO NOTHING
-                            """,
-                            (
-                                order_id,
-                                f"{broker_order_id}-fill",
-                                ticker,
-                                side,
-                                qty,
-                                Decimal(str(round(exec_price, 4))),
-                                published_at,
-                            ),
-                        )
-                        if side == "buy":
-                            prev_qty = int(positions.get(ticker, {}).get("qty", 0))
-                            prev_avg = float(positions.get(ticker, {}).get("avg_cost", 0.0))
-                            new_qty = prev_qty + qty
-                            new_avg = ((prev_qty * prev_avg) + (qty * exec_price)) / new_qty
-                            positions[ticker] = {"qty": new_qty, "avg_cost": new_avg}
-                            cash -= qty * exec_price
-                        else:
-                            prev_qty = int(positions.get(ticker, {}).get("qty", 0))
-                            prev_avg = float(positions.get(ticker, {}).get("avg_cost", 0.0))
-                            new_qty = max(prev_qty - qty, 0)
-                            if new_qty > 0:
-                                positions[ticker] = {"qty": new_qty, "avg_cost": prev_avg}
-                            else:
-                                positions.pop(ticker, None)
-                            cash += qty * exec_price
-
-                        if ticker in positions:
-                            cur.execute(
-                                """
-                                INSERT INTO positions (account_id, ticker, qty, avg_cost, updated_at)
-                                VALUES (%s, %s, %s, %s, %s)
-                                ON CONFLICT (account_id, ticker) DO UPDATE SET
-                                    qty = EXCLUDED.qty,
-                                    avg_cost = EXCLUDED.avg_cost,
-                                    updated_at = EXCLUDED.updated_at
-                                """,
-                                (
-                                    account_id,
-                                    ticker,
-                                    int(positions[ticker]["qty"]),
-                                    Decimal(str(round(positions[ticker]["avg_cost"], 4))),
-                                    published_at,
-                                ),
-                            )
-                        else:
-                            cur.execute(
-                                "DELETE FROM positions WHERE account_id = %s AND ticker = %s",
-                                (account_id, ticker),
-                            )
-                        cur.execute(
-                            "UPDATE accounts SET cash = %s, updated_at = %s WHERE account_id = %s",
-                            (Decimal(str(round(cash, 2))), published_at, account_id),
+                        cash = _record_simulated_trade(
+                            cur=cur,
+                            account_id=account_id,
+                            decision_id=decision_id,
+                            ticker=ticker,
+                            side=proposal.action.value,
+                            qty=proposal.qty,
+                            exec_price=exec_price,
+                            trade_dt=published_at,
+                            positions=positions,
+                            cash=cash,
                         )
                 conn.commit()
             print(
                 f"{td} {ticker} {proposal.action.value} qty={proposal.qty} "
-                f"price={exec_price:.2f} approved={approved}"
+                f"price={exec_price:.2f} approved={approved}",
+                flush=True,
             )
             time.sleep(0.35)
+
+        for pos_ticker in sorted(list(positions.keys())):
+            pos_state = positions[pos_ticker]
+            qty = int(pos_state["qty"])
+            avg_cost = float(pos_state["avg_cost"])
+            if qty <= 0 or avg_cost <= 0:
+                continue
+            pos_bar = _latest_bar_on_or_before(prices, pos_ticker, td)
+            if pos_bar is None:
+                continue
+            close_price = pos_bar["close"]
+            pnl_pct = (close_price - avg_cost) / avg_cost
+            rule = None
+            if pnl_pct <= stop_loss_pct:
+                rule = "stop_loss"
+                reasoning = (
+                    f"Stop-loss triggered at {pnl_pct * 100:.2f}% "
+                    f"(threshold {stop_loss_pct * 100:.2f}%, close ${close_price:.2f} vs avg ${avg_cost:.2f})."
+                )
+            elif pnl_pct >= take_profit_pct:
+                rule = "take_profit"
+                reasoning = (
+                    f"Take-profit triggered at +{pnl_pct * 100:.2f}% "
+                    f"(threshold +{take_profit_pct * 100:.2f}%, close ${close_price:.2f} vs avg ${avg_cost:.2f})."
+                )
+            if rule is None:
+                continue
+            checks = {
+                "kill_switch_off": True,
+                "sell_shares_available": True,
+                rule: True,
+            }
+            with get_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO decisions (
+                            news_id, ticker, action, qty, reasoning, model, approved, guardrail_checks, created_at
+                        )
+                        VALUES (NULL, %s, 'sell', %s, %s, 'risk_rules', TRUE, %s, %s)
+                        RETURNING id
+                        """,
+                        (pos_ticker, qty, reasoning, json.dumps(checks), snap_dt),
+                    )
+                    decision_id = cur.fetchone()[0]
+                    cash = _record_simulated_trade(
+                        cur=cur,
+                        account_id=account_id,
+                        decision_id=decision_id,
+                        ticker=pos_ticker,
+                        side="sell",
+                        qty=qty,
+                        exec_price=close_price,
+                        trade_dt=snap_dt,
+                        positions=positions,
+                        cash=cash,
+                    )
+                conn.commit()
+            approved_total += 1
+            risk_exits_total += 1
+            print(
+                f"{td} {pos_ticker} RISK_EXIT {rule} qty={qty} close={close_price:.2f} pnl={pnl_pct * 100:+.2f}%",
+                flush=True,
+            )
 
         eod_mv = 0.0
         for pos_ticker, pos_state in positions.items():
@@ -426,20 +525,24 @@ def replay(days: int = 30, max_per_day: int = 3, max_calls: int = 60, reset: boo
                     ),
                 )
             conn.commit()
-        print(f"EOD {td}: cash={cash:.2f} equity={eod_equity:.2f} pnl={eod_pnl:+.2f} open_positions={len(positions)}")
+        print(
+            f"EOD {td}: cash={cash:.2f} equity={eod_equity:.2f} pnl={eod_pnl:+.2f} open_positions={len(positions)}",
+            flush=True,
+        )
         prev_close_dt = snap_dt
 
     print(
-        f"replay_complete days={len(trading_days)} calls={calls_used} "
-        f"approved={approved_total} final_equity={eod_equity:.2f} final_pnl={eod_pnl:+.2f}"
+        f"replay_complete days={len(trading_days)} calls={calls_used} approved={approved_total} "
+        f"risk_exits={risk_exits_total} final_equity={eod_equity:.2f} final_pnl={eod_pnl:+.2f}",
+        flush=True,
     )
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--days", type=int, default=30)
-    parser.add_argument("--max-per-day", type=int, default=3)
-    parser.add_argument("--max-calls", type=int, default=60)
+    parser.add_argument("--days", type=int, default=90)
+    parser.add_argument("--max-per-day", type=int, default=2)
+    parser.add_argument("--max-calls", type=int, default=125)
     parser.add_argument("--no-reset", action="store_true")
     args = parser.parse_args()
     replay(

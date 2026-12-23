@@ -188,8 +188,8 @@ export function App() {
       const [p, pos, dec, snaps] = await Promise.all([
         fetchPortfolio(),
         fetchPositions(),
-        fetchDecisions(60),
-        fetchSnapshots(180),
+        fetchDecisions(150),
+        fetchSnapshots(200),
       ]);
       setPortfolio(p);
       setPositions(pos);
