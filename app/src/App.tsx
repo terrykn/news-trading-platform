@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import {
   ArrowUpRight,
+  Github,
   Lock,
   RefreshCw,
   ShieldAlert,
@@ -402,6 +403,15 @@ export function App() {
               </form>
             )}
 
+            <a
+              href="https://github.com/terrykn/news-trading-platform"
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex h-9 items-center gap-2 rounded-control border border-white/[0.08] bg-transparent px-3 text-[13px] font-normal text-ink-secondary transition-[color,background-color,border-color] duration-150 ease-desk hover:border-white/[0.14] hover:bg-surface-raised hover:text-ink-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-signal-accent/70"
+            >
+              <Github className="h-4 w-4 text-ink-muted" strokeWidth={1.5} />
+              GitHub
+            </a>
 
             <Button
               variant="outline"
